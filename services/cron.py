@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from db import supabase
+from services.db import supabase
 
 def delete_old_records():
     """Delete records older than 3 hours."""

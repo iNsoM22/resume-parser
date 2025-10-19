@@ -1,10 +1,14 @@
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+import os
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from pypdf import PdfReader
-from pdf2image import convert_from_path
 import tempfile
-from db import supabase
+from services.db import supabase
 from uuid import uuid4
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 def generate_user_id():
@@ -24,11 +28,6 @@ def extract_text_from_pdf(filename: str):
     return text
 
 
-def pdf_to_image(filename: str):
-    images = convert_from_path(filename)
-    return images
-
-
 def split_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200):
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -40,8 +39,20 @@ def split_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200):
 
 
 def get_embeddings():
-    embeddings = GoogleGenerativeAIEmbeddings()
+    """Initialize Hugging Face Embeddings Model (Free & Fast)."""
+    embeddings = HuggingFaceEndpointEmbeddings(
+        huggingfacehub_api_token=os.getenv("HUGGINGFACE_API_KEY"),
+        model="sentence-transformers/all-MiniLM-L6-v2"
+    )    
     return embeddings
+
+
+def store_job_description(user_id: str, resume_id: str, job_description: str):
+    supabase.table("job_descriptions").insert({
+        "user_id": user_id,
+        "resume_id": resume_id,
+        "description": job_description
+    }).execute()
 
 
 def store_vector(user_id: str, resume_id: str, text_chunks: list[str], embeddings):
@@ -52,7 +63,9 @@ def store_vector(user_id: str, resume_id: str, text_chunks: list[str], embedding
             "resume_id": resume_id,
             "content": chunk,
             "embedding": vector,
-            "metadata": {}
+            "metadata": {
+                "user_id": user_id,
+            }
         }
         for chunk, vector in zip(text_chunks, vectors)
     ]
@@ -67,7 +80,7 @@ def retrieve_vectors(user_id: str, query_vector, top_k: int = 5):
             {
                 "query_embedding": query_vector,
                 "match_count": top_k,
-                "user_filter": {"user_id": user_id}
+                "user_id": user_id
             }
         ).execute()
 
@@ -82,7 +95,7 @@ def retrieve_vectors(user_id: str, query_vector, top_k: int = 5):
                 "metadata": r.get("metadata"),
                 "similarity": r.get("similarity"),
             })
-
+            
         return results
 
     except Exception as e:
@@ -90,8 +103,47 @@ def retrieve_vectors(user_id: str, query_vector, top_k: int = 5):
         return []
 
 
-def call_google_vision_api(image):
-    # Placeholder function for Google Vision API call
-    # In actual implementation, this would send the image to Google Vision API
-    # and return the extracted text.
-    return "Extracted text from image"
+def get_job_description(user_id: str) -> str:
+    response = supabase.table("job_descriptions").select("description").eq("user_id", user_id).execute()
+    if response.data and len(response.data) > 0:
+        return response.data[0].get("description", "")
+    return ""
+
+
+def enhance_query(query: str) -> str:
+    if not query or not query.strip():
+        return query
+    
+    try:
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash", 
+            temperature=0.2,
+            google_api_key=os.getenv("GEMINI_API_KEY")
+        )
+        
+        enhance_prompt = f"""
+        Enhance the following user question to make it clearer, more specific,
+        and better structured for getting accurate answers.
+        Instructions:
+        - Keep the core intent of the question
+        - Add necessary context if obvious
+        - Make vague terms more specific
+        - Ensure grammatical correctness
+        - Keep it concise (don't make it unnecessarily long)
+        
+        Original question: {query}
+        Enhanced question:"""
+        
+        response = llm.invoke(enhance_prompt)
+        enhanced_query = response.content
+        
+        if enhanced_query and enhanced_query.strip():
+        
+            enhanced_query = enhanced_query.strip().strip('"\'')
+            return enhanced_query
+        else:
+            return query
+            
+    except Exception as e:
+        print(f"Error enhancing query: {e}")
+        return query
